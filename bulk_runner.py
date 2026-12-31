@@ -1,5 +1,3 @@
-
-
 import asyncio
 import contextvars
 import json
@@ -9,6 +7,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from inspect import signature
+from threading import RLock
 
 import requests
 
@@ -30,20 +29,24 @@ from craftland import (
 # ── Constants ───────────────────────────────────────────────────
 DISCONNECT_OPCODES = ("0b00", "0c00", "1e00")
 
-DEFAULT_UDP_INFO_TIMEOUT = 30.0  
+DEFAULT_UDP_INFO_TIMEOUT = 30.0
 DEFAULT_RESTART_DELAY    = 4.0
-DEFAULT_BATCH_SIZE       = 200
-DEFAULT_MATCHES_PER_ACC  = 300
-
+DEFAULT_BATCH_SIZE       = 500      # ── 500 accounts per batch
+DEFAULT_MATCHES_PER_ACC  = 20       # ── 20 matches per account (500 × 20 = 10k)
+MAX_RETRIES_PER_MATCH    = 10       # ── retry each failed match 10x
+MAX_CONSECUTIVE_FAILURES = 50       # ── safety valve per account
 
 WORKSHOP_LIKE_HOST = "clientbp.ppmainecoonghj.com"
 WORKSHOP_LIKE_URL  = f"https://{WORKSHOP_LIKE_HOST}/SendWorkshopLike"
 WORKSHOP_LIKE_MODE = 53
 
 
+# ── OAuth credential cache (open_id + access_token) ─────────────
+_oauth_cache: dict = {}
+_oauth_cache_lock = RLock()
+
 
 def _send_workshop_like_sync(jwt, map_code, match_id):
-
     try:
         payload = assemble_proto({
             1: map_code,
@@ -158,10 +161,13 @@ class BulkMatchManager:
 
         self.running = False
         self.accounts: list = []
-        self.playing = 0
-        self.finished = 0
+        self.playing = 0          # concurrent matches in progress
+        self.finished = 0         # total finished matches (CMD 103 received)
+        self.like_success = 0     # successful workshop likes
+        self.like_failed = 0      # failed workshop likes
         self.current_batch = 0
         self.total_batches = 0
+        self.cycle = 0
         self._log_q: "queue.Queue[str]" = queue.Queue()
         self._thread = None
 
@@ -191,7 +197,10 @@ class BulkMatchManager:
             "map_code":      self.map_code,
             "current_batch": self.current_batch,
             "total_batches": self.total_batches,
+            "cycle":         self.cycle,
             "send_like":     self.send_like,
+            "like_success":  self.like_success,
+            "like_failed":   self.like_failed,
         }
 
     # ── lifecycle ──────────────────────────────────────────────
@@ -203,8 +212,11 @@ class BulkMatchManager:
         self.accounts = accounts
         self.playing = 0
         self.finished = 0
+        self.like_success = 0
+        self.like_failed = 0
         self.current_batch = 0
         self.total_batches = 0
+        self.cycle = 0
         self.running = True
         self._thread = threading.Thread(target=self._run_sync, daemon=True)
         self._thread.start()
@@ -224,30 +236,38 @@ class BulkMatchManager:
             loop.close()
             self.running = False
 
-    # ── orchestration ──────────────────────────────────────────
+    # ── orchestration (continuous cycles) ──────────────────────
     async def _run(self):
         total = len(self.accounts)
         self.total_batches = (total + self.batch_size - 1) // self.batch_size
         self.log(
-            f"Starting: {total} accounts in {self.total_batches} "
-            f"batch(es) of {self.batch_size}  map=#FREEFIRE{self.map_code}"
+            f"▶ Continuous run: {total} accounts, batch_size={self.batch_size}, "
+            f"matches_per_account={self.matches_per_account}, "
+            f"batches_per_cycle={self.total_batches}"
         )
 
-        for bi in range(self.total_batches):
-            if not self.running:
-                break
-            self.current_batch = bi + 1
-            start = bi * self.batch_size
-            batch = self.accounts[start:start + self.batch_size]
-            self.log(
-                f"=== Batch {self.current_batch}/{self.total_batches} "
-                f"({len(batch)} accounts) ==="
-            )
-            await self._run_batch(batch)
-            self.log(f"=== Batch {self.current_batch} complete ===")
+        while self.running:
+            self.cycle += 1
+            self.log(f"╔═══════ CYCLE {self.cycle} START ═══════╗")
 
-        self.log("ALL BATCHES COMPLETE")
-        self.running = False
+            for bi in range(self.total_batches):
+                if not self.running:
+                    break
+                self.current_batch = bi + 1
+                start = bi * self.batch_size
+                batch = self.accounts[start:start + self.batch_size]
+                target = len(batch) * self.matches_per_account
+                self.log(
+                    f"=== Batch {self.current_batch}/{self.total_batches} "
+                    f"({len(batch)} accounts, target {target} matches) ==="
+                )
+                await self._run_batch(batch)
+                self.log(f"=== Batch {self.current_batch} complete ===")
+
+            if self.running:
+                self.log(f"╚═══════ CYCLE {self.cycle} COMPLETE — restarting ═══════╝")
+
+        self.log("RUN STOPPED")
 
     async def _run_batch(self, batch: list):
         workers = min(max(len(batch), 1), 256)
@@ -268,35 +288,51 @@ class BulkMatchManager:
     async def _account_worker(self, uid, pw, idx, executor):
         """
         Infinite, OVERLAPPING match loop for one account.
+        Stops this account when it finishes matches_per_account matches
+        OR hits MAX_CONSECUTIVE_FAILURES.
         """
         finished_count = 0
         started_count = 0
+        consecutive_failures = 0
         live_tasks: set = set()
 
         while finished_count < self.matches_per_account and self.running:
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                self.log(
+                    f"[{idx}] ✖ Giving up — {consecutive_failures} "
+                    f"consecutive failures (finished {finished_count})"
+                )
+                break
+
             started_count += 1
             match_no = started_count
             joined_evt = asyncio.Event()
 
             async def _run_and_count(match_no=match_no, joined_evt=joined_evt):
-                nonlocal finished_count
+                nonlocal finished_count, consecutive_failures
                 self.playing += 1
                 try:
-                    result = await self._run_one_match(
+                    result = await self._run_with_retry(
                         uid, pw, idx, match_no, executor, joined_evt
                     )
                     if result == "finished":
                         finished_count += 1
                         self.finished += 1
-                        self.log(f"[{idx}.{match_no}] ✅ Match finished "
-                                 f"({finished_count}/{self.matches_per_account})")
-                    elif result == "no_udp_info":
-                        self.log(f"[{idx}.{match_no}] ⚠ No UDP info — gave up on this attempt")
+                        consecutive_failures = 0
+                        self.log(
+                            f"[{idx}.{match_no}] ✅ Match finished "
+                            f"({finished_count}/{self.matches_per_account})"
+                        )
+                    elif result == "udp_ended":
+                        consecutive_failures += 1
+                        self.log(f"[{idx}.{match_no}] ↻ UDP ended without CMD 103")
                     else:
-                        self.log(f"[{idx}.{match_no}] ↻ Session ended: {result}")
+                        consecutive_failures += 1
+                        self.log(f"[{idx}.{match_no}] ✖ Match failed: {result}")
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
+                    consecutive_failures += 1
                     self.log(f"[{idx}.{match_no}] ✖ Error: {e}")
                 finally:
                     self.playing = max(0, self.playing - 1)
@@ -307,7 +343,9 @@ class BulkMatchManager:
 
             joined_wait = asyncio.ensure_future(joined_evt.wait())
             try:
-                await asyncio.wait({joined_wait, t}, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait(
+                    {joined_wait, t}, return_when=asyncio.FIRST_COMPLETED
+                )
             finally:
                 if not joined_wait.done():
                     joined_wait.cancel()
@@ -319,18 +357,89 @@ class BulkMatchManager:
         if live_tasks:
             await asyncio.gather(*live_tasks, return_exceptions=True)
 
+    # ── retry wrapper ──────────────────────────────────────────
+    async def _run_with_retry(self, uid, pw, idx, match_no, executor, joined_evt):
+        """
+        Retry the whole match attempt up to MAX_RETRIES_PER_MATCH times.
+        Setup failures (auth, tcp, no udp info, disconnect) are retried.
+        A session that joined but ended without CMD 103 is NOT retried
+        (the overlap loop will already have spawned the next match).
+        """
+        last_result = "unknown"
+        for attempt in range(1, MAX_RETRIES_PER_MATCH + 1):
+            try:
+                result = await self._run_one_match(
+                    uid, pw, idx, match_no, executor, joined_evt
+                )
+                if result == "finished":
+                    return "finished"
+                if result == "udp_ended":
+                    # Joined, ended without CMD 103 → next cycle's match already spawned
+                    return "udp_ended"
+                last_result = result
+                if attempt < MAX_RETRIES_PER_MATCH:
+                    self.log(
+                        f"[{idx}.{match_no}] ↻ Retry {attempt}/"
+                        f"{MAX_RETRIES_PER_MATCH}: {result}"
+                    )
+                    await asyncio.sleep(2.0)
+                else:
+                    self.log(
+                        f"[{idx}.{match_no}] ✖ Gave up after "
+                        f"{MAX_RETRIES_PER_MATCH} attempts: {result}"
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                last_result = f"error: {e}"
+                if attempt < MAX_RETRIES_PER_MATCH:
+                    self.log(
+                        f"[{idx}.{match_no}] ✖ Retry {attempt}/"
+                        f"{MAX_RETRIES_PER_MATCH}: {e}"
+                    )
+                    await asyncio.sleep(2.0)
+                else:
+                    self.log(
+                        f"[{idx}.{match_no}] ✖ Gave up after "
+                        f"{MAX_RETRIES_PER_MATCH} attempts: {e}"
+                    )
+        return last_result
+
     # ── single-match flow ──────────────────────────────────────
     async def _run_one_match(self, uid, pw, idx, match_no, executor, joined_evt):
         tag = f"{idx}.{match_no}"
         loop = asyncio.get_event_loop()
 
-        # 1. OAuth
-        oid, at = await loop.run_in_executor(executor, oauth, uid, pw)
+        # 1. OAuth — cached (open_id + access_token)
+        with _oauth_cache_lock:
+            cached = _oauth_cache.get(uid)
+        if cached:
+            oid, at = cached
+            used_cache = True
+        else:
+            oid, at = await loop.run_in_executor(executor, oauth, uid, pw)
+            with _oauth_cache_lock:
+                _oauth_cache[uid] = (oid, at)
+            used_cache = False
 
-        # 2. MajorLogin
-        jwt, sk, siv, acc_id, srv_t, kts = await loop.run_in_executor(
-            executor, major_login, oid, at, "4"
-        )
+        # 2. MajorLogin — if cached token rejected, refresh oauth and retry once
+        try:
+            jwt, sk, siv, acc_id, srv_t, kts = await loop.run_in_executor(
+                executor, major_login, oid, at, "4"
+            )
+        except Exception as e:
+            if used_cache:
+                self.log(f"[{tag}] Cached oauth rejected ({e}) — refreshing")
+                with _oauth_cache_lock:
+                    _oauth_cache.pop(uid, None)
+                oid, at = await loop.run_in_executor(executor, oauth, uid, pw)
+                with _oauth_cache_lock:
+                    _oauth_cache[uid] = (oid, at)
+                jwt, sk, siv, acc_id, srv_t, kts = await loop.run_in_executor(
+                    executor, major_login, oid, at, "4"
+                )
+            else:
+                raise
 
         # 3. GetLoginData
         gld = await loop.run_in_executor(executor, get_login_data, jwt, oid, "4")
@@ -437,8 +546,10 @@ class BulkMatchManager:
                 joined_evt.set()
 
             if match_finished.is_set():
-                self.log(f"[{tag}] 🔵 UDP: CMD 103 received — match finished, "
-                         f"no more UDP pings for this match")
+                self.log(
+                    f"[{tag}] 🔵 UDP: CMD 103 received — match finished, "
+                    f"no more UDP pings for this match"
+                )
 
                 # ── SendWorkshopLike after CMD 103 ──────────────
                 if self.send_like:
@@ -452,13 +563,19 @@ class BulkMatchManager:
                             jwt, self.map_code, match_id,
                         )
                         if like_ok:
-                            self.log(f"[{tag}] ✓ Workshop like sent (HTTP {like_status})")
+                            self.like_success += 1
+                            self.log(
+                                f"[{tag}] ✓ Workshop like sent (HTTP {like_status}) "
+                                f"[total: {self.like_success}]"
+                            )
                         else:
+                            self.like_failed += 1
                             self.log(
                                 f"[{tag}] ✗ Workshop like failed "
                                 f"(HTTP {like_status}): {like_body}"
                             )
                     except Exception as e:
+                        self.like_failed += 1
                         self.log(f"[{tag}] ✗ Workshop like exception: {e}")
 
                 return "finished"

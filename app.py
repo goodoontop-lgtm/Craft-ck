@@ -1,5 +1,3 @@
-
-
 import json
 import os
 import queue
@@ -7,7 +5,6 @@ import re
 import secrets
 import sqlite3
 import time
-import tempfile
 from collections import deque
 from functools import wraps
 from threading import RLock
@@ -34,44 +31,10 @@ COOKIE_NAME   = "craftland_auth"
 MAX_FAILED    = 5                       # failed logins before lockout
 LOCKOUT_SECS  = 900                     # 15 min
 
-INFINITE_MATCHES      = 10 ** 9
-DEFAULT_RESTART_DELAY = 4.0
-DEFAULT_BATCH_SIZE    = 200
-
-def _data_dir():
-    d = os.environ.get("DATA_DIR") or os.path.join(tempfile.gettempdir(), "ggcraft_data")
-    try:
-        os.makedirs(d, exist_ok=True)
-    except Exception:
-        d = tempfile.gettempdir()
-    return d
-
-def accounts_path(user_id=None):
-    uid = str(user_id or "default")
-    safe = re.sub(r"[^A-Za-z0-9_-]", "_", uid)[:64]
-    return os.path.join(_data_dir(), f"accounts_{safe}.json")
-
-def save_accounts_disk(user_id, accounts):
-    path = accounts_path(user_id)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(accounts if isinstance(accounts, list) else [], f, ensure_ascii=False)
-    os.replace(tmp, path)
-    return path
-
-def load_accounts_disk(user_id):
-    path = accounts_path(user_id)
-    if not os.path.exists(path):
-        return []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, list):
-            return [a for a in data if isinstance(a, dict)]
-    except Exception:
-        return []
-    return []
-
+INFINITE_MATCHES            = 10 ** 9
+DEFAULT_RESTART_DELAY       = 4.0
+DEFAULT_BATCH_SIZE          = 500       
+DEFAULT_MATCHES_PER_ACCOUNT = 20       
 
 
 # ────────────────────────────────────────────────────────────────
@@ -158,20 +121,12 @@ _managers_lock = RLock()
 def get_manager(user_id: int) -> StreamingBulkManager:
     with _managers_lock:
         if user_id not in _managers:
-            mgr = StreamingBulkManager(
+            _managers[user_id] = StreamingBulkManager(
                 batch_size=DEFAULT_BATCH_SIZE,
-                matches_per_account=INFINITE_MATCHES,
+                matches_per_account=DEFAULT_MATCHES_PER_ACCOUNT,
                 map_code=DEFAULT_MAP,
                 restart_delay=DEFAULT_RESTART_DELAY,
             )
-            # restore accounts after worker/process recycle
-            try:
-                restored = load_accounts_disk(user_id)
-                if restored:
-                    mgr.accounts = restored
-            except Exception:
-                pass
-            _managers[user_id] = mgr
         return _managers[user_id]
 
 
@@ -385,11 +340,9 @@ def upload_accounts():
     manager.accounts = accounts
     manager.playing = 0
     manager.finished = 0
-    try:
-        save_accounts_disk(u["id"], accounts)
-        manager.log(f"Loaded {len(accounts)} accounts (saved)")
-    except Exception as e:
-        manager.log(f"Loaded {len(accounts)} accounts (save failed: {e})")
+    manager.like_success = 0
+    manager.like_failed = 0
+    manager.log(f"Loaded {len(accounts)} accounts")
     return jsonify({"ok": True, "count": len(accounts)})
 
 
@@ -419,10 +372,6 @@ def start_matches():
             if not accounts:
                 return jsonify({"error": "no valid accounts in payload"}), 400
             manager.accounts = accounts
-            try:
-                save_accounts_disk(u["id"], accounts)
-            except Exception:
-                pass
 
         if not manager.accounts:
             return jsonify({"error": "upload accounts first"}), 400
@@ -433,6 +382,25 @@ def start_matches():
             except (TypeError, ValueError):
                 pass
 
+        if "matches_per_account" in data:
+            try:
+                v = int(data["matches_per_account"])
+                if v > 0:
+                    manager.matches_per_account = v
+            except (TypeError, ValueError):
+                pass
+
+        if "batch_size" in data:
+            try:
+                v = int(data["batch_size"])
+                if v > 0:
+                    manager.batch_size = v
+            except (TypeError, ValueError):
+                pass
+
+        if "send_like" in data:
+            manager.send_like = bool(data["send_like"])
+
         manager.start(manager.accounts, map_code=map_code)
 
     return jsonify({
@@ -440,7 +408,9 @@ def start_matches():
         "map_code": map_code,
         "accounts": len(manager.accounts),
         "restart_delay": manager.restart_delay,
-        "matches_per_account": "infinite",
+        "batch_size": manager.batch_size,
+        "matches_per_account": manager.matches_per_account,
+        "send_like": manager.send_like,
     })
 
 
@@ -455,6 +425,36 @@ def stop_matches():
 @login_required
 def stats():
     return jsonify(get_manager(current_user()["id"]).stats())
+
+
+# ────────────────────────────────────────────────────────────────
+#  Like toggle + status
+# ────────────────────────────────────────────────────────────────
+@app.route("/api/like/toggle", methods=["POST"])
+@login_required
+def toggle_like():
+    u = current_user()
+    manager = get_manager(u["id"])
+    data = request.get_json(silent=True) or {}
+    if "enabled" in data:
+        manager.send_like = bool(data["enabled"])
+    else:
+        manager.send_like = not manager.send_like
+    manager.log(
+        f"👍 Workshop likes {'ENABLED' if manager.send_like else 'DISABLED'}"
+    )
+    return jsonify({"ok": True, "send_like": manager.send_like})
+
+
+@app.route("/api/like/status", methods=["GET"])
+@login_required
+def like_status():
+    manager = get_manager(current_user()["id"])
+    return jsonify({
+        "send_like":    manager.send_like,
+        "like_success": manager.like_success,
+        "like_failed":  manager.like_failed,
+    })
 
 
 # ────────────────────────────────────────────────────────────────
@@ -535,4 +535,4 @@ if __name__ == "__main__":
     print(f" → Index   : {os.path.join(BASE_DIR, INDEX_HTML)}")
     if not os.path.isfile(os.path.join(BASE_DIR, INDEX_HTML)):
         print("   [!] index.html not found — create it next to app.py")
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), threaded=True)
+    app.run(host="0.0.0.0", port=5000, threaded=True)
